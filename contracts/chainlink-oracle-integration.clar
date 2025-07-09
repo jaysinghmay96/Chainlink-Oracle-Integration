@@ -5,10 +5,14 @@
 (define-constant ERR_STALE_DATA (err u103))
 (define-constant ERR_INSUFFICIENT_FUNDS (err u104))
 (define-constant ERR_INVALID_THRESHOLD (err u105))
+(define-constant ERR_INSUFFICIENT_ORACLES (err u106))
+(define-constant ERR_DEVIATION_TOO_HIGH (err u107))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var price-threshold uint u100000000)
 (define-data-var oracle-fee uint u1000000)
+(define-data-var min-oracles-required uint u3)
+(define-data-var max-price-deviation uint u500)
 
 (define-map oracle-feeds
   { feed-id: (string-ascii 32) }
@@ -36,6 +40,28 @@
 (define-map user-subscriptions
   principal
   { active-alerts: uint, total-fees-paid: uint }
+)
+
+(define-map aggregated-feeds
+  { feed-id: (string-ascii 32) }
+  {
+    median-price: uint,
+    oracle-count: uint,
+    updated-at: uint,
+    min-price: uint,
+    max-price: uint,
+    deviation: uint,
+    is-valid: bool
+  }
+)
+
+(define-map oracle-feed-data
+  { feed-id: (string-ascii 32), oracle: principal }
+  {
+    price: uint,
+    updated-at: uint,
+    is-active: bool
+  }
 )
 
 (define-public (initialize-oracle (oracle principal))
@@ -91,6 +117,8 @@
         )
         (err u200)
       )
+      
+
       
       (asserts!
         (is-ok (check-and-trigger-alerts feed-id new-price))
@@ -195,6 +223,92 @@
   )
 )
 
+(define-public (submit-oracle-price (feed-id (string-ascii 32)) (price uint))
+  (let ((oracle-authorized (default-to false (map-get? authorized-oracles tx-sender))))
+    (asserts! oracle-authorized ERR_UNAUTHORIZED)
+    (asserts! (> price u0) ERR_INVALID_PRICE)
+    
+    (map-set oracle-feed-data
+      { feed-id: feed-id, oracle: tx-sender }
+      {
+        price: price,
+        updated-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    
+    (unwrap-panic (update-aggregated-feed feed-id))
+    (ok true)
+  )
+)
+
+(define-public (set-min-oracles (new-min uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> new-min u0) ERR_INVALID_THRESHOLD)
+    (ok (var-set min-oracles-required new-min))
+  )
+)
+
+(define-public (set-max-deviation (new-deviation uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> new-deviation u0) ERR_INVALID_THRESHOLD)
+    (ok (var-set max-price-deviation new-deviation))
+  )
+)
+
+(define-private (update-aggregated-feed (feed-id (string-ascii 32)))
+  (let (
+    (oracle1-data (map-get? oracle-feed-data { feed-id: feed-id, oracle: (var-get contract-owner) }))
+    (oracle2-data (map-get? oracle-feed-data { feed-id: feed-id, oracle: tx-sender }))
+    (oracle3-data (map-get? oracle-feed-data { feed-id: feed-id, oracle: (var-get contract-owner) }))
+  )
+    (let ((oracle-count (+ (if (is-some oracle1-data) u1 u0) 
+                          (+ (if (is-some oracle2-data) u1 u0) 
+                             (if (is-some oracle3-data) u1 u0)))))
+      (if (>= oracle-count (var-get min-oracles-required))
+        (let (
+          (price1 (match oracle1-data data (get price data) u0))
+          (price2 (match oracle2-data data (get price data) u0))
+          (price3 (match oracle3-data data (get price data) u0))
+          (avg-price (/ (+ price1 (+ price2 price3)) oracle-count))
+          (min-price (if (and (> price1 u0) (< price1 price2)) price1 price2))
+          (max-price (if (and (> price1 u0) (> price1 price2)) price1 price2))
+          (deviation (calculate-deviation min-price max-price avg-price))
+        )
+          (if (<= deviation (var-get max-price-deviation))
+            (begin
+              (map-set aggregated-feeds
+                { feed-id: feed-id }
+                {
+                  median-price: avg-price,
+                  oracle-count: oracle-count,
+                  updated-at: stacks-block-height,
+                  min-price: min-price,
+                  max-price: max-price,
+                  deviation: deviation,
+                  is-valid: true
+                }
+              )
+              (ok true)
+            )
+            (err ERR_DEVIATION_TOO_HIGH)
+          )
+        )
+        (err ERR_INSUFFICIENT_ORACLES)
+      )
+    )
+  )
+)
+
+(define-private (calculate-deviation (min-price uint) (max-price uint) (avg-price uint))
+  (if (is-eq avg-price u0)
+    u0
+    (/ (* (- max-price min-price) u10000) avg-price)
+  )
+)
+
 (define-private (check-and-trigger-alerts (feed-id (string-ascii 32)) (current-price uint))
   (ok true)
 )
@@ -257,8 +371,29 @@
   {
     owner: (var-get contract-owner),
     price-threshold: (var-get price-threshold),
-    oracle-fee: (var-get oracle-fee)
+    oracle-fee: (var-get oracle-fee),
+    min-oracles-required: (var-get min-oracles-required),
+    max-price-deviation: (var-get max-price-deviation)
   }
+)
+
+(define-read-only (get-aggregated-feed (feed-id (string-ascii 32)))
+  (map-get? aggregated-feeds { feed-id: feed-id })
+)
+
+(define-read-only (get-aggregated-price (feed-id (string-ascii 32)))
+  (let ((feed-data (map-get? aggregated-feeds { feed-id: feed-id })))
+    (match feed-data
+      feed (if (get is-valid feed)
+             (some (get median-price feed))
+             none)
+      none
+    )
+  )
+)
+
+(define-read-only (get-oracle-feed-data (feed-id (string-ascii 32)) (oracle principal))
+  (map-get? oracle-feed-data { feed-id: feed-id, oracle: oracle })
 )
 
 (define-read-only (calculate-price-change (feed-id (string-ascii 32)) (previous-price uint))
