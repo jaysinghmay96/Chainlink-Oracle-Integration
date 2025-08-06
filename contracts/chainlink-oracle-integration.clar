@@ -7,12 +7,14 @@
 (define-constant ERR_INVALID_THRESHOLD (err u105))
 (define-constant ERR_INSUFFICIENT_ORACLES (err u106))
 (define-constant ERR_DEVIATION_TOO_HIGH (err u107))
+(define-constant ERR_INVALID_PERIOD (err u108))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var price-threshold uint u100000000)
 (define-data-var oracle-fee uint u1000000)
 (define-data-var min-oracles-required uint u3)
 (define-data-var max-price-deviation uint u500)
+(define-data-var twap-window uint u100)
 
 (define-map oracle-feeds
   { feed-id: (string-ascii 32) }
@@ -61,6 +63,25 @@
     price: uint,
     updated-at: uint,
     is-active: bool
+  }
+)
+
+(define-map twap-data
+  { feed-id: (string-ascii 32) }
+  {
+    cumulative-price: uint,
+    last-price: uint,
+    last-updated: uint,
+    total-weight: uint,
+    twap-price: uint
+  }
+)
+
+(define-map price-snapshots
+  { feed-id: (string-ascii 32), timestamp: uint }
+  {
+    price: uint,
+    block-height: uint
   }
 )
 
@@ -118,7 +139,7 @@
         (err u200)
       )
       
-
+      (unwrap-panic (update-twap feed-id new-price))
       
       (asserts!
         (is-ok (check-and-trigger-alerts feed-id new-price))
@@ -258,6 +279,92 @@
   )
 )
 
+(define-public (initialize-twap (feed-id (string-ascii 32)) (initial-price uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> initial-price u0) ERR_INVALID_PRICE)
+    
+    (map-set twap-data
+      { feed-id: feed-id }
+      {
+        cumulative-price: u0,
+        last-price: initial-price,
+        last-updated: stacks-block-height,
+        total-weight: u0,
+        twap-price: initial-price
+      }
+    )
+    
+    (map-set price-snapshots
+      { feed-id: feed-id, timestamp: stacks-block-height }
+      {
+        price: initial-price,
+        block-height: stacks-block-height
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (set-twap-window (new-window uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> new-window u0) ERR_INVALID_PERIOD)
+    (ok (var-set twap-window new-window))
+  )
+)
+
+(define-private (update-twap (feed-id (string-ascii 32)) (new-price uint))
+  (let (
+    (current-twap (default-to 
+      { cumulative-price: u0, last-price: new-price, last-updated: stacks-block-height, total-weight: u0, twap-price: new-price }
+      (map-get? twap-data { feed-id: feed-id })))
+    (time-elapsed (- stacks-block-height (get last-updated current-twap)))
+    (window-size (var-get twap-window))
+  )
+    (if (> time-elapsed u0)
+      (let (
+        (weight (if (> time-elapsed window-size) window-size time-elapsed))
+        (weighted-price (* (get last-price current-twap) weight))
+        (new-cumulative (+ (get cumulative-price current-twap) weighted-price))
+        (new-total-weight (+ (get total-weight current-twap) weight))
+        (calculated-twap (if (> new-total-weight u0) (/ new-cumulative new-total-weight) new-price))
+      )
+        (begin
+          (map-set twap-data
+            { feed-id: feed-id }
+            {
+              cumulative-price: new-cumulative,
+              last-price: new-price,
+              last-updated: stacks-block-height,
+              total-weight: new-total-weight,
+              twap-price: calculated-twap
+            }
+          )
+          
+          (map-set price-snapshots
+            { feed-id: feed-id, timestamp: stacks-block-height }
+            {
+              price: new-price,
+              block-height: stacks-block-height
+            }
+          )
+          
+          (ok calculated-twap)
+        )
+      )
+      (begin
+        (map-set twap-data
+          { feed-id: feed-id }
+          (merge current-twap { last-price: new-price })
+        )
+        (ok (get twap-price current-twap))
+      )
+    )
+  )
+)
+
 (define-private (update-aggregated-feed (feed-id (string-ascii 32)))
   (let (
     (oracle1-data (map-get? oracle-feed-data { feed-id: feed-id, oracle: (var-get contract-owner) }))
@@ -394,6 +501,29 @@
 
 (define-read-only (get-oracle-feed-data (feed-id (string-ascii 32)) (oracle principal))
   (map-get? oracle-feed-data { feed-id: feed-id, oracle: oracle })
+)
+
+(define-read-only (get-twap-data (feed-id (string-ascii 32)))
+  (map-get? twap-data { feed-id: feed-id })
+)
+
+(define-read-only (get-twap-price (feed-id (string-ascii 32)))
+  (let ((twap-info (map-get? twap-data { feed-id: feed-id })))
+    (match twap-info
+      data (some (get twap-price data))
+      none
+    )
+  )
+)
+
+(define-read-only (get-price-snapshot (feed-id (string-ascii 32)) (timestamp uint))
+  (map-get? price-snapshots { feed-id: feed-id, timestamp: timestamp })
+)
+
+(define-read-only (get-twap-config)
+  {
+    twap-window: (var-get twap-window)
+  }
 )
 
 (define-read-only (calculate-price-change (feed-id (string-ascii 32)) (previous-price uint))
