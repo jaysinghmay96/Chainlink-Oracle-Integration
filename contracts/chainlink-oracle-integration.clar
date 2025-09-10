@@ -8,6 +8,7 @@
 (define-constant ERR_INSUFFICIENT_ORACLES (err u106))
 (define-constant ERR_DEVIATION_TOO_HIGH (err u107))
 (define-constant ERR_INVALID_PERIOD (err u108))
+(define-constant ERR_ORACLE_NOT_ACTIVE (err u109))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var price-threshold uint u100000000)
@@ -15,6 +16,7 @@
 (define-data-var min-oracles-required uint u3)
 (define-data-var max-price-deviation uint u500)
 (define-data-var twap-window uint u100)
+(define-data-var reputation-decay-rate uint u10)
 
 (define-map oracle-feeds
   { feed-id: (string-ascii 32) }
@@ -85,10 +87,47 @@
   }
 )
 
+(define-map oracle-reputation
+  principal
+  {
+    total-submissions: uint,
+    accurate-submissions: uint,
+    response-time-sum: uint,
+    last-active: uint,
+    reputation-score: uint,
+    consecutive-failures: uint
+  }
+)
+
+(define-map feed-oracle-performance
+  { feed-id: (string-ascii 32), oracle: principal }
+  {
+    submissions: uint,
+    accuracy-rating: uint,
+    average-response-time: uint,
+    last-submission: uint
+  }
+)
+
 (define-public (initialize-oracle (oracle principal))
   (begin
     (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
-    (ok (map-set authorized-oracles oracle true))
+    
+    (map-set authorized-oracles oracle true)
+    
+    (map-set oracle-reputation
+      oracle
+      {
+        total-submissions: u0,
+        accurate-submissions: u0,
+        response-time-sum: u0,
+        last-active: stacks-block-height,
+        reputation-score: u5000,
+        consecutive-failures: u0
+      }
+    )
+    
+    (ok true)
   )
 )
 
@@ -259,6 +298,11 @@
     )
     
     (unwrap-panic (update-aggregated-feed feed-id))
+    
+    (let ((is-accurate (evaluate-price-accuracy tx-sender feed-id price)))
+      (unwrap-panic (update-oracle-reputation tx-sender feed-id is-accurate))
+    )
+    
     (ok true)
   )
 )
@@ -361,6 +405,78 @@
         )
         (ok (get twap-price current-twap))
       )
+    )
+  )
+)
+
+(define-public (set-reputation-decay-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> new-rate u0) ERR_INVALID_THRESHOLD)
+    (ok (var-set reputation-decay-rate new-rate))
+  )
+)
+
+(define-private (update-oracle-reputation (oracle principal) (feed-id (string-ascii 32)) (is-accurate bool))
+  (let (
+    (current-rep (default-to 
+      { total-submissions: u0, accurate-submissions: u0, response-time-sum: u0, last-active: stacks-block-height, reputation-score: u5000, consecutive-failures: u0 }
+      (map-get? oracle-reputation oracle)))
+    (current-perf (default-to
+      { submissions: u0, accuracy-rating: u5000, average-response-time: u50, last-submission: stacks-block-height }
+      (map-get? feed-oracle-performance { feed-id: feed-id, oracle: oracle })))
+    (new-total (+ (get total-submissions current-rep) u1))
+    (new-accurate (if is-accurate (+ (get accurate-submissions current-rep) u1) (get accurate-submissions current-rep)))
+    (accuracy-score (if (> new-total u0) (/ (* new-accurate u10000) new-total) u0))
+    (new-failures (if is-accurate u0 (+ (get consecutive-failures current-rep) u1)))
+    (reputation-adjustment (if is-accurate u100 (- u0 u200)))
+    (new-score (+ (get reputation-score current-rep) reputation-adjustment))
+    (clamped-score (if (> new-score u10000) u10000 (if (< new-score u0) u0 new-score)))
+  )
+    (begin
+      (map-set oracle-reputation
+        oracle
+        {
+          total-submissions: new-total,
+          accurate-submissions: new-accurate,
+          response-time-sum: (+ (get response-time-sum current-rep) u50),
+          last-active: stacks-block-height,
+          reputation-score: clamped-score,
+          consecutive-failures: new-failures
+        }
+      )
+      
+      (map-set feed-oracle-performance
+        { feed-id: feed-id, oracle: oracle }
+        {
+          submissions: (+ (get submissions current-perf) u1),
+          accuracy-rating: accuracy-score,
+          average-response-time: u50,
+          last-submission: stacks-block-height
+        }
+      )
+      
+      (ok clamped-score)
+    )
+  )
+)
+
+(define-private (evaluate-price-accuracy (oracle principal) (feed-id (string-ascii 32)) (submitted-price uint))
+  (let (
+    (aggregated (map-get? aggregated-feeds { feed-id: feed-id }))
+    (deviation-threshold (var-get max-price-deviation))
+  )
+    (match aggregated
+      agg-data (let (
+        (median-price (get median-price agg-data))
+        (price-diff (if (>= submitted-price median-price) 
+                      (- submitted-price median-price)
+                      (- median-price submitted-price)))
+        (deviation-pct (if (> median-price u0) (/ (* price-diff u10000) median-price) u0))
+      )
+        (<= deviation-pct deviation-threshold)
+      )
+      true
     )
   )
 )
@@ -523,6 +639,40 @@
 (define-read-only (get-twap-config)
   {
     twap-window: (var-get twap-window)
+  }
+)
+
+(define-read-only (get-oracle-reputation (oracle principal))
+  (map-get? oracle-reputation oracle)
+)
+
+(define-read-only (get-oracle-performance (feed-id (string-ascii 32)) (oracle principal))
+  (map-get? feed-oracle-performance { feed-id: feed-id, oracle: oracle })
+)
+
+(define-read-only (get-oracle-score (oracle principal))
+  (let ((rep-data (map-get? oracle-reputation oracle)))
+    (match rep-data
+      data (some (get reputation-score data))
+      none
+    )
+  )
+)
+
+(define-read-only (get-oracle-accuracy (oracle principal))
+  (let ((rep-data (map-get? oracle-reputation oracle)))
+    (match rep-data
+      data (if (> (get total-submissions data) u0)
+             (some (/ (* (get accurate-submissions data) u10000) (get total-submissions data)))
+             (some u0))
+      none
+    )
+  )
+)
+
+(define-read-only (get-reputation-config)
+  {
+    reputation-decay-rate: (var-get reputation-decay-rate)
   }
 )
 
