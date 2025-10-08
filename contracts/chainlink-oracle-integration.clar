@@ -9,6 +9,8 @@
 (define-constant ERR_DEVIATION_TOO_HIGH (err u107))
 (define-constant ERR_INVALID_PERIOD (err u108))
 (define-constant ERR_ORACLE_NOT_ACTIVE (err u109))
+(define-constant ERR_CIRCUIT_BREAKER_ACTIVE (err u110))
+(define-constant ERR_VOLATILITY_TOO_HIGH (err u111))
 
 (define-data-var contract-owner principal CONTRACT_OWNER)
 (define-data-var price-threshold uint u100000000)
@@ -17,6 +19,9 @@
 (define-data-var max-price-deviation uint u500)
 (define-data-var twap-window uint u100)
 (define-data-var reputation-decay-rate uint u10)
+(define-data-var volatility-threshold uint u2000)
+(define-data-var circuit-breaker-cooldown uint u50)
+(define-data-var emergency-pause bool false)
 
 (define-map oracle-feeds
   { feed-id: (string-ascii 32) }
@@ -109,6 +114,27 @@
   }
 )
 
+(define-map circuit-breaker-status
+  { feed-id: (string-ascii 32) }
+  {
+    is-active: bool,
+    triggered-at: uint,
+    trigger-price: uint,
+    previous-price: uint,
+    volatility-percentage: uint,
+    cooldown-until: uint
+  }
+)
+
+(define-map volatility-history
+  { feed-id: (string-ascii 32), block: uint }
+  {
+    price-change: uint,
+    percentage: uint,
+    was-triggered: bool
+  }
+)
+
 (define-public (initialize-oracle (oracle principal))
   (begin
     (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
@@ -162,6 +188,8 @@
     (asserts! oracle-authorized ERR_UNAUTHORIZED)
     (asserts! (is-some feed-data) ERR_ORACLE_NOT_FOUND)
     (asserts! (> new-price u0) ERR_INVALID_PRICE)
+    
+    (asserts! (is-ok (check-circuit-breaker feed-id new-price)) (unwrap-err-panic (check-circuit-breaker feed-id new-price)))
     
     (let ((current-feed (unwrap-panic feed-data)))
       (asserts! (get is-active current-feed) ERR_ORACLE_NOT_FOUND)
@@ -404,6 +432,120 @@
           (merge current-twap { last-price: new-price })
         )
         (ok (get twap-price current-twap))
+      )
+    )
+  )
+)
+
+(define-public (set-volatility-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> new-threshold u0) ERR_INVALID_THRESHOLD)
+    (ok (var-set volatility-threshold new-threshold))
+  )
+)
+
+(define-public (set-circuit-breaker-cooldown (new-cooldown uint))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (asserts! (> new-cooldown u0) ERR_INVALID_PERIOD)
+    (ok (var-set circuit-breaker-cooldown new-cooldown))
+  )
+)
+
+(define-public (emergency-pause-toggle)
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (ok (var-set emergency-pause (not (var-get emergency-pause))))
+  )
+)
+
+(define-public (reset-circuit-breaker (feed-id (string-ascii 32)))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    
+    (map-set circuit-breaker-status
+      { feed-id: feed-id }
+      {
+        is-active: false,
+        triggered-at: u0,
+        trigger-price: u0,
+        previous-price: u0,
+        volatility-percentage: u0,
+        cooldown-until: u0
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-private (check-circuit-breaker (feed-id (string-ascii 32)) (new-price uint))
+  (let (
+    (current-feed (map-get? oracle-feeds { feed-id: feed-id }))
+    (breaker-status (default-to 
+      { is-active: false, triggered-at: u0, trigger-price: u0, previous-price: u0, volatility-percentage: u0, cooldown-until: u0 }
+      (map-get? circuit-breaker-status { feed-id: feed-id })))
+    (is-paused (var-get emergency-pause))
+  )
+    (if is-paused
+      (err ERR_CIRCUIT_BREAKER_ACTIVE)
+      (match current-feed
+        feed (let (
+          (current-price (get price feed))
+          (is-breaker-active (get is-active breaker-status))
+          (cooldown-end (get cooldown-until breaker-status))
+        )
+          (if (and is-breaker-active (< stacks-block-height cooldown-end))
+            (err ERR_CIRCUIT_BREAKER_ACTIVE)
+            (let (
+              (price-diff (if (>= new-price current-price)
+                            (- new-price current-price)
+                            (- current-price new-price)))
+              (volatility-pct (if (> current-price u0) (/ (* price-diff u10000) current-price) u0))
+              (threshold (var-get volatility-threshold))
+            )
+              (if (> volatility-pct threshold)
+                (begin
+                  (map-set circuit-breaker-status
+                    { feed-id: feed-id }
+                    {
+                      is-active: true,
+                      triggered-at: stacks-block-height,
+                      trigger-price: new-price,
+                      previous-price: current-price,
+                      volatility-percentage: volatility-pct,
+                      cooldown-until: (+ stacks-block-height (var-get circuit-breaker-cooldown))
+                    }
+                  )
+                  
+                  (map-set volatility-history
+                    { feed-id: feed-id, block: stacks-block-height }
+                    {
+                      price-change: price-diff,
+                      percentage: volatility-pct,
+                      was-triggered: true
+                    }
+                  )
+                  
+                  (err ERR_VOLATILITY_TOO_HIGH)
+                )
+                (begin
+                  (map-set volatility-history
+                    { feed-id: feed-id, block: stacks-block-height }
+                    {
+                      price-change: price-diff,
+                      percentage: volatility-pct,
+                      was-triggered: false
+                    }
+                  )
+                  (ok true)
+                )
+              )
+            )
+          )
+        )
+        (ok true)
       )
     )
   )
@@ -673,6 +815,35 @@
 (define-read-only (get-reputation-config)
   {
     reputation-decay-rate: (var-get reputation-decay-rate)
+  }
+)
+
+(define-read-only (get-circuit-breaker-status (feed-id (string-ascii 32)))
+  (map-get? circuit-breaker-status { feed-id: feed-id })
+)
+
+(define-read-only (is-circuit-breaker-active (feed-id (string-ascii 32)))
+  (let ((breaker (map-get? circuit-breaker-status { feed-id: feed-id })))
+    (match breaker
+      data (and (get is-active data) (< stacks-block-height (get cooldown-until data)))
+      false
+    )
+  )
+)
+
+(define-read-only (get-volatility-history (feed-id (string-ascii 32)) (block uint))
+  (map-get? volatility-history { feed-id: feed-id, block: block })
+)
+
+(define-read-only (is-emergency-paused)
+  (var-get emergency-pause)
+)
+
+(define-read-only (get-circuit-breaker-config)
+  {
+    volatility-threshold: (var-get volatility-threshold),
+    cooldown-period: (var-get circuit-breaker-cooldown),
+    emergency-pause: (var-get emergency-pause)
   }
 )
 
