@@ -12,7 +12,11 @@
 (define-constant ERR_CIRCUIT_BREAKER_ACTIVE (err u110))
 (define-constant ERR_VOLATILITY_TOO_HIGH (err u111))
 
+(define-constant ERR_NO_PENDING_OWNER (err u112))
+(define-constant ERR_NOT_PENDING_OWNER (err u113))
+
 (define-data-var contract-owner principal CONTRACT_OWNER)
+(define-data-var pending-owner (optional principal) none)
 (define-data-var price-threshold uint u100000000)
 (define-data-var oracle-fee uint u1000000)
 (define-data-var min-oracles-required uint u3)
@@ -722,6 +726,35 @@
 
 (define-read-only (is-oracle-authorized (oracle principal))
   (default-to false (map-get? authorized-oracles oracle))
+)
+
+(define-public (transfer-ownership (new-owner principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR_UNAUTHORIZED)
+    (var-set pending-owner (some new-owner))
+    (ok true)
+  )
+)
+
+(define-public (accept-ownership)
+  (let ((p (var-get pending-owner)))
+    (match p
+      new-owner (begin
+        (asserts! (is-eq tx-sender new-owner) ERR_NOT_PENDING_OWNER)
+        (var-set contract-owner new-owner)
+        (var-set pending-owner none)
+        (ok true))
+      ERR_NO_PENDING_OWNER
+    )
+  )
+)
+
+(define-read-only (get-owner)
+  (var-get contract-owner)
+)
+
+(define-read-only (get-pending-owner)
+  (var-get pending-owner)
 )
 
 (define-read-only (get-user-alert (user principal) (feed-id (string-ascii 32)))
